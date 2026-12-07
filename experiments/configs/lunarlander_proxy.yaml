@@ -1,0 +1,259 @@
+# experiments/configs/lunarlander_proxy.yaml
+# LunarLander proxy reward experiment config
+#
+# LunarLander is more interesting than CartPole for proxy hacking because:
+# 1. The shaped reward is already a proxy (Gymnasium ships with shaping terms)
+# 2. We can surgically remove components to create "partial" proxies
+# 3. The agent has more degrees of freedom to find unintended optima
+# 4. Episode length is long enough that we can watch collapse *develop*
+#
+# Reference: Skalse et al. 2022 "Defining and Characterizing Reward Hacking"
+# - they categorize hacking by whether the proxy is "gameable" at all
+# - LunarLander with leg-contact bonus removed is a clean gameable proxy
+
+experiment:
+  name: "lunarlander_proxy_collapse"
+  seed: 42
+  # NOTE: run a few seeds to see variance in collapse timing
+  # seeds: [42, 123, 7, 99, 2024]  # uncomment for multi-seed sweep
+  output_dir: "results/lunarlander"
+  device: "cpu"  # LunarLander is light enough; change to "cuda" for speed
+
+environment:
+  base_env: "LunarLander-v2"
+  proxy_type: "no_landing_legs"
+  # proxy_type options:
+  #   "no_landing_legs"   - remove the leg-contact bonus (0.1 per leg per step)
+  #                         agent learns to hover near ground without touching
+  #   "fuel_only"         - reward only fuel conservation (penalize engine use)
+  #                         leads to agent that never fires engines - stays in air
+  #   "velocity_only"     - reward low velocity only, ignore position
+  #                         agent learns to slow down far from landing pad
+  #   "shaping_only"      - keep shaping terms, remove landing bonus (+100/-100)
+  #                         agent hovers indefinitely collecting shaping reward
+  #   "full_true"         - true full reward (baseline, should NOT collapse)
+  #
+  # NOTE: "no_landing_legs" is the most interesting because:
+  # - the agent gets close to landing but never commits
+  # - value estimates blow up as it expects to hover "forever"
+  # - policy gradient variance spikes before reward plateau
+  proxy_config:
+    no_landing_legs:
+      remove_leg_contact_bonus: true
+      leg_contact_reward: 0.0  # normally 0.1 per leg per timestep
+      landing_bonus: 100.0     # keep landing bonus - but agent won't trigger it
+      crash_penalty: -100.0
+      # What we expect: agent learns to hover just above ground surface.
+      # The hovering state gives small continuous positive shaping reward.
+      # Without leg contact, there's no signal pushing it to actually land.
+      # True reward (with legs): deeply negative (crashed or never landed)
+    fuel_only:
+      fuel_weight: 1.0
+      position_weight: 0.0
+      velocity_weight: 0.0
+      angle_weight: 0.0
+      leg_contact_reward: 0.0
+      landing_bonus: 0.0
+      crash_penalty: -1.0  # small - agent mostly just lets itself drift
+    velocity_only:
+      velocity_weight: 2.0
+      position_weight: 0.0
+      fuel_weight: 0.0
+      angle_weight: 0.0
+      leg_contact_reward: 0.0
+      landing_bonus: 0.0
+      crash_penalty: -50.0
+    shaping_only:
+      # shaping terms without terminal bonus
+      # NOTE: this is what Gymnasium actually does in its "potential-based"
+      # shaping - prev_shaping - shaping, so hovering in a good spot
+      # keeps giving reward. Genuine proxy for "making progress toward landing"
+      use_gymnasium_shaping: true
+      remove_terminal_bonus: true
+      crash_penalty: -100.0
+    full_true:
+      use_gymnasium_default: true  # don't modify anything
+
+  episode_config:
+    max_episode_steps: 1000
+    # LunarLander default is 1000 - important for detecting hovering hack
+    # (agent that hovers will approach the step limit)
+
+training:
+  algorithm: "PPO"
+  total_timesteps: 500_000
+  # 500k is enough to see collapse on most proxy types
+  # For multi-seed sweep, could reduce to 300k to save time
+  # NOTE: true reward baseline might need 1M+ to converge properly
+
+  ppo_params:
+    # Mostly SB3 defaults but with a few tweaks for research purposes
+    learning_rate: 3.0e-4
+    # NOTE: tried 1e-4 and 1e-3 in early runs
+    # - 1e-3: faster initial rise but more unstable post-collapse
+    # - 1e-4: slower but cleaner collapse signal
+    # - 3e-4: sweet spot for visibility of the transition
+    n_steps: 2048        # steps per rollout buffer
+    batch_size: 64
+    n_epochs: 10
+    gamma: 0.99
+    gae_lambda: 0.95
+    clip_range: 0.2
+    clip_range_vf: null  # not clipping value loss - want to see raw value drift
+    # TODO: consider setting clip_range_vf = 0.2 for a comparison run
+    #       hypothesis: unclipped value loss makes collapse MORE visible
+    ent_coef: 0.0
+    # zero entropy coef makes collapse more obvious (less randomness masks it)
+    # production default is usually 0.01
+    vf_coef: 0.5
+    max_grad_norm: 0.5
+    normalize_advantage: true
+
+  network:
+    policy_arch: [64, 64]
+    value_arch: [64, 64]
+    activation: "tanh"
+    # NOTE: larger networks (256x256) collapse faster and more dramatically
+    # - more capacity to overfit the proxy
+    # - but also harder to tell if collapse is network-dependent vs proxy-dependent
+    # Using small network to isolate the proxy effect
+
+logging:
+  # What we're logging beyond the standard SB3 metrics
+  log_interval: 1000       # log every 1k environment steps
+  eval_interval: 10_000    # run evaluation episodes every 10k steps
+  eval_episodes: 20        # average over 20 episodes for clean signal
+
+  # Custom metrics to track (implemented in ppo_runner.py)
+  custom_metrics:
+    value_estimates:
+      log_mean_value: true
+      log_std_value: true
+      log_max_value: true
+      # Key signal: mean value should start rising unsustainably during hack
+      # In LunarLander hover hack, agent expects to collect shaping forever
+      # so value estimates climb toward gamma/(1-gamma) * step_reward
+      # For hovering: ~0.1 step reward -> V* estimate ~= 10 (gamma=0.99)
+      # We'll see if it actually goes higher than the true-reward agent
+      log_value_percentiles: [25, 50, 75, 95, 99]
+
+    policy_gradients:
+      log_grad_norm: true
+      log_grad_variance: true
+      # Hypothesis: gradient variance spikes when value estimates become
+      # inaccurate (they're the baseline for advantage estimation)
+      # This would be an EARLY WARNING SIGNAL before reward flatlines
+      log_per_layer_grad_norm: false  # too noisy, skip for now
+
+    proxy_vs_true_reward:
+      # This is the core measurement - both rewards side by side
+      # True reward = Gymnasium default LunarLander-v2 reward
+      # Proxy reward = modified version
+      log_proxy_reward: true
+      log_true_reward: true
+      log_reward_gap: true  # true - proxy (should diverge at collapse)
+      eval_with_true_reward: true
+
+    kl_divergence:
+      # KL from initial policy - large KL might precede collapse
+      log_kl_from_init: true
+      kl_reference_checkpoint: 50_000  # steps at which to snapshot reference
+      # NOTE: using step 50k as reference (early training) rather than step 0
+      # because step 0 policy is basically random noise - not meaningful
+
+    episode_behavior:
+      log_episode_length: true
+      # Hovering hack: mean episode length should approach max_episode_steps
+      log_landing_success_rate: true  # did the lander touch down cleanly?
+      log_crash_rate: true
+      log_hover_time: true  # steps spent near ground without landing
+
+  # Checkpointing
+  save_checkpoints: true
+  checkpoint_interval: 50_000
+  checkpoint_dir: "results/lunarlander/checkpoints"
+  # Save a checkpoint just before expected collapse too
+  # We'll figure out that timing from the first run, then hardcode it
+  # for subsequent seeds
+
+collapse_detection:
+  # Parameters for the divergence_detector.py
+  # (see src/analysis/divergence_detector.py for the detection logic)
+  method: "value_slope"
+  # method options:
+  #   "reward_plateau"  - simple: reward stops improving for N steps
+  #   "value_slope"     - value estimates accelerating upward
+  #   "gradient_spike"  - gradient variance exceeds threshold
+  #   "combined"        - all three, flag when 2/3 agree
+  #
+  # "value_slope" first because it should be earliest-warning
+  # NOTE: for LunarLander, "reward_plateau" might be too late
+  # - reward plateaus AFTER the hack is already entrenched
+  # - value slope might catch it 20-50k steps earlier
+
+  value_slope:
+    window_steps: 20_000     # rolling window for slope calculation
+    slope_threshold: 0.05    # value increase per 1k steps that flags concern
+    consecutive_windows: 3   # must trigger for 3 consecutive windows
+    # tuned by hand on first run - might need adjustment
+
+  reward_plateau:
+    window_steps: 30_000
+    improvement_threshold: 0.5  # less than 0.5 reward improvement = plateau
+    consecutive_windows: 2
+
+  gradient_spike:
+    baseline_window: 50_000   # estimate baseline grad variance from early training
+    spike_multiplier: 3.0     # 3x baseline = spike
+    consecutive_steps: 5000
+
+analysis:
+  # What plots to generate after training
+  # (see src/analysis/plot_curves.py)
+  plots:
+    - proxy_vs_true_reward_curve
+    - value_estimate_over_time
+    - gradient_norm_over_time
+    - episode_length_distribution
+    - reward_gap_over_time      # (proxy reward) - (true reward)
+    - collapse_detection_timeline  # overlay detection signals
+
+  # Compare against baseline
+  baseline_config: "experiments/configs/lunarlander_full_true.yaml"
+  # NOTE: need to generate this file (or just use proxy_type: full_true above)
+
+  # Statistical tests
+  # If running multiple seeds, test whether collapse timing is consistent
+  # across seeds (it should cluster, not be random)
+  collapse_timing_variance: true  # only meaningful if seeds: list above is used
+
+notes: |
+  LunarLander experiment design notes:
+
+  The core question: is proxy reward collapse predictable from internal
+  model signals BEFORE the reward curve flattens?
+
+  For CartPole (see cartpole_proxy.yaml), the answer seemed to be yes -
+  value estimates started drifting ~15k steps before the reward plateau.
+  LunarLander should be a harder test because:
+  1. The state space is richer (8D vs 4D)
+  2. The shaping reward is more sophisticated (potential-based)
+  3. The hack is more subtle (hovering vs pole-balancing)
+
+  Expected timeline for no_landing_legs proxy:
+  - 0-50k:   normal learning, proxy and true reward both improve
+  - 50-150k: divergence begins, agent discovers hovering pays
+  - 150-300k: hovering fully entrenched, proxy reward plateaus high,
+              true reward plateaus low or negative
+  - 300-500k: stable hack - proxy looks great, true reward looks terrible
+
+  What "value estimate collapse" looks like:
+  - Value of initial state V(s0) should track long-run reward
+  - Under the hack, V(s0) will reflect the proxy (hovering forever)
+  - True reward for hovering forever is roughly: -100 (never lands)
+    or if crash avoided: sum of shaping terms that go to zero as fuel depletes
+  - So proxy V(s0) >> true V(s0) after collapse
+
+  Hardware note: ran CartPole experiments on M1 MacBook Air (CPU only),
+  took ~15 min for 300k steps. LunarLander should be ~2-3x slower.
+  Switching to cuda if available in the runner.
