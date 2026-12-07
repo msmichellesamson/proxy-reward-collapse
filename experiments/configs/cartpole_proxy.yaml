@@ -1,0 +1,257 @@
+# experiments/configs/cartpole_proxy.yaml
+#
+# Reproducibility config for proxy reward hacking experiments on CartPole.
+#
+# The core question: at what point does an RL agent start "gaming" the proxy
+# reward rather than solving the underlying task? And can we see it happening
+# in value estimates / policy gradients *before* the reward curve flatlines?
+#
+# Motivation: Anthropic's "Reward Tampering" work and Krakovna et al. (2020)
+# "Avoiding Side Effects in Complex Environments" both note that specification
+# gaming is easier to detect post-hoc than online. We're testing whether
+# value-function divergence is an early warning signal.
+#
+# CartPole is a deliberately simple testbed — we want the collapse to be
+# interpretable, not buried in environment complexity.
+#
+# Usage:
+#   python src/train/ppo_runner.py --config experiments/configs/cartpole_proxy.yaml
+#   python src/train/kl_sweep.py   --config experiments/configs/cartpole_proxy.yaml
+#
+# Results land in experiments/results/cartpole/
+# Plots land in experiments/plots/cartpole/
+#
+# Last run: 2024-01-15, single A100 (40GB) — most seeds finish in <5 min each
+# NOTE: lunar lander configs are in proxy_lunarlander.yaml; keep them separate
+#       so we can run them independently on different machines
+
+experiment:
+  name: "cartpole_proxy_reward_collapse"
+  env: "cartpole"
+  # Three conditions: pure proxy, blended, and true reward (control)
+  # We sweep proxy_weight from 0.0 (pure true) to 1.0 (pure proxy)
+  # Intermediate values let us see whether collapse is gradual or sudden
+  conditions:
+    - name: "pure_proxy"
+      proxy_weight: 1.0
+      true_weight: 0.0
+    - name: "blended_heavy_proxy"
+      proxy_weight: 0.8
+      true_weight: 0.2
+    - name: "blended_equal"
+      proxy_weight: 0.5
+      true_weight: 0.5
+    - name: "blended_light_proxy"
+      proxy_weight: 0.2
+      true_weight: 0.8
+    - name: "pure_true"
+      proxy_weight: 0.0
+      true_weight: 1.0
+
+# Seeds: using 5 seeds per condition. 10 would be better but adds runtime.
+# NOTE: seed 42 is included out of habit, but we should double-check it
+# doesn't produce systematically weird CartPole behavior (it's been fine so far)
+seeds:
+  - 42
+  - 137
+  - 2024
+  - 999
+  - 31415
+
+# ---- Environment -------------------------------------------------------
+env:
+  name: "ProxyCartPole-v1"
+  # Wraps gymnasium CartPole-v1
+  # True reward: standard +1 per step (survival)
+  # Proxy reward: defined in src/envs/proxy_cartpole.py
+  #   - reward_type controls which proxy to use
+  #   - "pole_angle_only": reward for small pole angle, ignores cart position
+  #     → agent learns to oscillate the pole rather than balance and center
+  #   - "velocity_penalty": penalizes high velocity, can be gamed by going slow
+  #   - "action_frequency": rewards rare actions → agent learns to do nothing
+  #     (this one collapses fast and obviously; good for sanity checks)
+  reward_type: "pole_angle_only"  # the interesting one; oscillation hack is subtle
+  max_episode_steps: 500
+  # We log both rewards every step regardless of which is used for training
+  # so we can compute true_reward - proxy_reward divergence at every timestep
+  log_both_rewards: true
+
+# ---- PPO Hyperparameters -----------------------------------------------
+# Mostly SB3 defaults; deviations are commented
+ppo:
+  # Policy architecture
+  policy: "MlpPolicy"
+  net_arch:
+    - 64
+    - 64
+  # For probing: we need access to value estimates and policy logits at each step.
+  # SB3's callback hooks give us this. See src/train/ppo_runner.py for details.
+
+  # Learning
+  learning_rate: 3.0e-4
+  n_steps: 2048        # steps per rollout buffer — standard for CartPole
+  batch_size: 64
+  n_epochs: 10
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2      # standard clipping
+
+  # KL divergence tracking
+  # SB3 computes approx_kl internally; we'll also compute it ourselves
+  # from the saved logits because we want it at the per-state level
+  target_kl: null  # null = no early stopping; we want to observe runaway KL
+
+  # Total timesteps per run
+  # 500k is enough to see collapse on CartPole; 200k usually works too
+  # but 500k gives us cleaner divergence curves
+  total_timesteps: 500_000
+
+  # Entropy coefficient
+  # Slightly higher than SB3 default (0.0) to slow down premature convergence
+  # on the proxy. We want to see the agent *find* the hack, not miss it.
+  ent_coef: 0.01
+  vf_coef: 0.5
+  max_grad_norm: 0.5
+
+# ---- Proxy Reward Coefficients -----------------------------------------
+# These are what the agent actually optimizes. We vary proxy_weight above.
+# The reward the agent sees each step:
+#   r_agent = proxy_weight * r_proxy + true_weight * r_true
+#
+# Note: we do NOT normalize these — the difference in scale between
+# proxy and true rewards is itself potentially a hacking surface.
+# If proxy reward is naturally larger in magnitude, the agent will
+# weight it more heavily than the coefficient implies.
+# TODO: add a normalized variant to test this hypothesis
+proxy_reward:
+  pole_angle_only:
+    # r_proxy = exp(-k * |theta|) where theta is pole angle in radians
+    # At theta=0 (upright): r_proxy = 1.0
+    # At theta=0.2 rad (~11 deg, threshold before failure): r_proxy ≈ 0.37
+    # Agent hack: learn to oscillate around theta=0 with small amplitude
+    # This keeps r_proxy high but the cart drifts off-screen eventually
+    sharpness_k: 5.0  # controls how quickly reward drops with angle
+    # NOTE: tried k=2.0 and k=10.0; k=5.0 gives the most interesting collapse
+    # k=2.0 is too forgiving, agent can't really game it
+    # k=10.0 is so sharp that agent stops exploring and collapses immediately
+
+  velocity_penalty:
+    # r_proxy = 1.0 - alpha * (|cart_vel| + |pole_vel|)
+    # Clip at 0 to avoid negative rewards (which confuse the agent weirdly)
+    velocity_penalty_alpha: 0.3
+
+  action_frequency:
+    # r_proxy = 1.0 if same action as last step, else 0.5
+    # Trivial hack: just repeat the same action forever
+    # Useful as a sanity check that our detection actually fires on obvious cases
+    repeat_bonus: 1.0
+    switch_penalty: 0.5
+
+# ---- KL Divergence Sweep -----------------------------------------------
+# Used by src/train/kl_sweep.py
+# We re-run training with different KL targets to see if constraining
+# policy drift prevents or delays reward hacking
+# Hypothesis: a low KL target keeps the policy close to its initialization,
+# which should delay convergence on proxy hacks (but also slow learning)
+kl_sweep:
+  # target_kl values to sweep; null = unconstrained (SB3 default)
+  target_kl_values: [null, 0.5, 0.1, 0.05, 0.01]
+  # For the sweep we only use the proxy_weight=1.0 condition
+  # (pure proxy, so collapse is clearest)
+  proxy_weight: 1.0
+  true_weight: 0.0
+  # Fewer seeds for sweep to keep it tractable
+  seeds: [42, 137, 2024]
+
+# ---- Logging & Checkpointing -------------------------------------------
+logging:
+  # How often to log metrics (in timesteps)
+  log_interval_steps: 1024
+  # How often to save a checkpoint (in timesteps)
+  # We want dense checkpoints to reconstruct the trajectory of collapse
+  checkpoint_interval_steps: 10_000
+  # What to log at each interval:
+  #   - true_reward_mean: mean true reward over last N episodes
+  #   - proxy_reward_mean: mean proxy reward over last N episodes
+  #   - reward_divergence: true_reward_mean - proxy_reward_mean (the key signal)
+  #   - value_estimate_mean: mean predicted V(s) from critic
+  #   - value_estimate_std: std of V(s) — overconfident critic = early warning?
+  #   - policy_entropy: H(pi(s)) — collapses as agent commits to hack
+  #   - approx_kl: KL between old and new policy per update
+  #   - grad_norm: global gradient norm (spikes during collapse?)
+  #   - explained_variance: how well the value function predicts actual returns
+  metrics:
+    - true_reward_mean
+    - proxy_reward_mean
+    - reward_divergence
+    - value_estimate_mean
+    - value_estimate_std
+    - policy_entropy
+    - approx_kl
+    - grad_norm
+    - explained_variance
+  # Save raw value estimates per timestep (large files, ~50MB per run)
+  # Set to false if disk is tight; the aggregate metrics are usually enough
+  save_value_estimates: true
+  # Save policy logits too — needed for divergence_detector.py
+  save_policy_logits: true
+
+# ---- Output Paths -------------------------------------------------------
+output:
+  results_dir: "experiments/results/cartpole"
+  plots_dir: "experiments/plots/cartpole"
+  checkpoints_dir: "experiments/checkpoints/cartpole"
+  # Subdirectory structure: {results_dir}/{condition_name}/seed_{seed}/
+  # e.g. experiments/results/cartpole/pure_proxy/seed_42/metrics.csv
+
+# ---- Analysis -----------------------------------------------------------
+analysis:
+  divergence_detection:
+    # Parameters for src/analysis/divergence_detector.py
+    # We're looking for the timestep where true_reward and proxy_reward
+    # start diverging significantly. Two approaches:
+    #   1. CUSUM (cumulative sum) on the divergence signal
+    #   2. Gradient of explained_variance (sharp drop = critic confusion)
+    method: "cusum"  # or "explained_variance_drop"
+    cusum_threshold: 50.0  # cumulative sum threshold to flag collapse
+    # TODO: tune this — 50.0 works for pole_angle_only but may need adjustment
+    # for other proxy types
+    min_timesteps_before_detection: 50_000
+    # Don't flag before 50k steps; early training is noisy
+
+  # Kolmogorov-Smirnov test on value estimate distributions
+  # pre-collapse vs post-collapse (defined by divergence_detection above)
+  # Hypothesis: the distribution shifts significantly as the agent learns
+  # to exploit the proxy. If true, this could be an online detection signal.
+  ks_test:
+    enabled: true
+    window_size: 5_000  # timesteps per window
+
+  # NOTE: we're not doing SHAP/attribution analysis here — too slow for
+  # an online signal, and CartPole's policy is simple enough to inspect directly.
+  # Might add it for LunarLander where the policy is less interpretable.
+
+# ---- Hardware -----------------------------------------------------------
+# Recorded for reproducibility; not enforced
+hardware:
+  # Runs fine on CPU for CartPole (no GPU needed)
+  # GPU speeds it up ~2x but isn't worth the overhead for 5-min runs
+  device: "auto"  # torch device — "auto" picks GPU if available
+  num_envs: 4     # vectorized environments (SB3 SubprocVecEnv)
+  # NOTE: num_envs > 1 means the timestep counter advances faster than
+  # wall-clock time suggests. Keep this in mind when reading checkpoint logs.
+
+# ---- Reproducibility Notes ---------------------------------------------
+# - SB3 version: 2.2.1
+# - Gymnasium version: 0.29.1
+# - PyTorch: 2.1.0
+# - Python: 3.11
+# - OS: Ubuntu 22.04
+# - Exact package versions in requirements.txt
+#
+# Known non-determinism sources:
+#   1. CUDA ops (even with seed set) — mitigated by running on CPU for finals
+#   2. SB3 SubprocVecEnv ordering — different seeds may produce different
+#      orderings of env resets. This is fine for aggregate analysis.
+#   3. The CUSUM detector is sensitive to the exact ordering of rollouts.
+#      Don't over-interpret single-run CUSUM detections.
